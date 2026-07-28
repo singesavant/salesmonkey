@@ -11,6 +11,10 @@ from salesmonkey import app
 LOGGER = logging.getLogger(__name__)
 
 DEALER_CLIENT_TYPE_IDS = [20902, 21688, 21683, 21989, 8167, 21794, 22007, 22010]
+ENTREPOT_BRASSERIE_ID = 2770
+PRODUIT_CATEGORIE_PERMANENTE_ID = 2981
+PRODUIT_CATEGORIE_EPHEMERE_ID = 2982
+PRODUIT_CATEGORIE_IDS = [PRODUIT_CATEGORIE_PERMANENTE_ID, PRODUIT_CATEGORIE_EPHEMERE_ID]
 
 
 class EasyBeerClient:
@@ -110,6 +114,48 @@ class EasyBeerClient:
 
         return clients
 
+    def list_stock_produits(self, filters=None):
+        body = {
+            "idsEntrepots": [ENTREPOT_BRASSERIE_ID],
+            "idsProduitsCategories": PRODUIT_CATEGORIE_IDS,
+            "statusStock": "actif",
+            "masquerStocksVides": False,
+            "typeConsolidation": "produit",
+        }
+        if filters:
+            body.update(filters)
+        return self._request("POST", "/stock/produits", json=body)
+
+    def get_produit(self, produit_id):
+        return self._request("GET", "/parametres/produit/edition/{0}".format(produit_id))
+
+    @staticmethod
+    def iter_stock_produits(consolidation):
+        for node in consolidation.get("consolidationsFilles") or []:
+            yield from EasyBeerClient._walk_stock_produits(node)
+
+    @staticmethod
+    def _walk_stock_produits(node):
+        produit = node.get("produit") or {}
+        if produit.get("idProduit"):
+            yield produit
+        for child in node.get("consolidationsFilles") or []:
+            yield from EasyBeerClient._walk_stock_produits(child)
+
+    @staticmethod
+    def unique_stock_produits(consolidation):
+        products = {}
+        for produit in EasyBeerClient.iter_stock_produits(consolidation):
+            products[produit["idProduit"]] = produit
+        return list(products.values())
+
+    def absolute_image_url(self, image_uri):
+        if not image_uri:
+            return None
+        if image_uri.startswith("http://") or image_uri.startswith("https://"):
+            return image_uri
+        return "{0}/{1}".format(self.host, image_uri.lstrip("/"))
+
     def is_dealer_type(self, client_type):
         if not client_type:
             return False
@@ -132,6 +178,10 @@ class EasyBeerClient:
             "Autres organismes",
             "Pro - sans douane",
         }
+
+    def list_brasserie_beers(self):
+        consolidation = self.list_stock_produits()
+        return self.unique_stock_produits(consolidation)
 
 
 easybeer_client = EasyBeerClient(
