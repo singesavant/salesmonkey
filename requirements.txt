@@ -13,4 +13,3 @@ requests-oauthlib>=1.3.0
 oauthlib
 sentry-sdk[flask]
 stripe
-geocoder

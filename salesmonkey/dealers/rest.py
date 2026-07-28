@@ -1,33 +1,13 @@
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 import logging
 
-import geocoder
-
-from werkzeug.exceptions import NotFound
-
-from flask_apispec import marshal_with, MethodResource, use_kwargs
-
-from erpnext_client.documents import (
-    ERPContact,
-    ERPAddress,
-    ERPCustomer,
-    ERPDeliveryNote,
-)
-
-from erpnext_client.schemas import (
-    Schema,
-    fields,
-    ERPCustomerSchema,
-    ERPContactSchema,
-    ERPAddressSchema,
-    ERPDeliveryNoteSchema,
-)
+from flask_apispec import marshal_with, MethodResource
+from marshmallow import Schema, fields
 
 from salesmonkey import cache
-from salesmonkey import app
 
 from ..rest import api_v1
-from ..erpnext import erp_client
+from ..easybeer import DEALER_CLIENT_TYPE_IDS, easybeer_client
 
 LOGGER = logging.getLogger(__name__)
 
@@ -52,71 +32,37 @@ class DealerList(MethodResource):
     List dealers
     """
 
-    @cache.memoize(timeout=30)
-    def _get_customer(self, name):
-        return erp_client.query(ERPCustomer).get(name=name)
-
     @cache.memoize(timeout=60 * 60 * 12)
     def get(self):
         three_months_ago = date.today() - timedelta(days=90)
         dealer_list = {}
         try:
-            delivery_list = erp_client.query(ERPDeliveryNote).list(
-                erp_fields=[
-                    "customer_name",
-                    "customer",
-                    "customer_group",
-                    "shipping_address",
-                ],
-                filters=[
-                    [
-                        "Delivery Note",
-                        "customer_group",
-                        "in",
-                        "Bar, Cave et Épicerie, Restaurant",
-                    ],
-                    [
-                        "Delivery Note",
-                        "posting_date",
-                        ">=",
-                        three_months_ago.strftime("%Y-%m-%d"),
-                    ],
-                    ["Delivery Note", "status", "!=", "Cancelled"],
-                ],
-                page_length=100,
+            client_list = easybeer_client.list_recent_dealer_clients(
+                three_months_ago, client_type_ids=DEALER_CLIENT_TYPE_IDS
             )
-        except ERPDeliveryNote.DoesNotExist:
-            raise NotFound
+        except Exception:
+            LOGGER.exception("Could not fetch dealers from EasyBeer")
+            return []
 
-        for delivery in delivery_list:
-            if delivery["customer_name"] not in dealer_list:
-                customer = self._get_customer(name=delivery["customer"])
-                dealer = DealerSchema()
-                dealer.name = customer["name"]
-                dealer.spot_type = delivery["customer_group"]
+        for client in client_list:
+            client_id = client.get("idClient")
+            if not client_id or client_id in dealer_list:
+                continue
 
-                if "shipping_address" in delivery:
-                    txt_address = (
-                        delivery["shipping_address"]
-                        .replace("<br>", ", ")
-                        .replace("\n", "")
-                        .rstrip(", ")
-                    )
+            client_type = client.get("type") or {}
+            if not easybeer_client.is_dealer_type(client_type):
+                continue
 
-                    # Forward geocode address
-                    try:
-                        geocoding = geocoder.google(
-                            txt_address, key=app.config["GOOGLE_API_MAPS_KEY"]
-                        )
-                        if geocoding.ok:
-                            dealer.position_lat = geocoding.lat
-                            dealer.position_lng = geocoding.lng
-                    except Exception:
-                        pass
+            dealer = DealerSchema()
+            dealer.name = client.get("nom")
+            dealer.spot_type = client_type.get("libelle")
+            client_address = client.get("adresse") or {}
+            dealer.address = client_address.get("complete")
+            dealer.position_lat = client_address.get("latitude")
+            dealer.position_lng = client_address.get("longitude")
 
-                    dealer.address = txt_address
-
-                dealer_list[dealer.name] = dealer
+            if dealer.address:
+                dealer_list[client_id] = dealer
 
         return [d for d in dealer_list.values()]
 

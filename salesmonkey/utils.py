@@ -80,7 +80,7 @@ class ResourceCache(Cache):
 
     @staticmethod
     def _extract_self_arg(f, args):
-        argspec_args = inspect.getargspec(f).args
+        argspec_args = inspect.getfullargspec(f).args
 
         if argspec_args and argspec_args[0] in ("self", "cls"):
             if hasattr(args[0], "__name__"):
