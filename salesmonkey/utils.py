@@ -1,35 +1,9 @@
-from datetime import datetime
-import random
-from base64 import b64encode
 import base64
 import inspect
-import json
 
 from flask_caching import Cache
 
-from hashlib import md5
 import hashlib
-
-
-class OrderNumberGenerator:
-    def generate(self, aCart):
-        monkey_species = [
-            "BABOON",
-            "MONKEY",
-            "APE",
-            "GORILLA",
-            "CAPUCHIN",
-            "TAMARIN",
-            "GIBBON",
-        ]
-        specie = random.choice(monkey_species)
-
-        num = "WEB{0}-{1}-{2}".format(
-            specie,
-            datetime.strftime(datetime.now(), "%Y%m%d"),
-            str(abs(42 + hash(datetime.now())))[:4],
-        )
-        return num
 
 
 class ResourceCache(Cache):

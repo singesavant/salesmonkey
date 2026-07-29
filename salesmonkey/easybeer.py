@@ -175,7 +175,6 @@ class EasyBeerClient:
             "Distributeur - sans douane",
             "Brasserie",
             "Torréfacteur",
-            "Autres organismes",
             "Pro - sans douane",
         }
 

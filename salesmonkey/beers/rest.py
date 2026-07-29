@@ -5,15 +5,11 @@ import logging
 import re
 import unicodedata
 
-from webargs import fields
 from werkzeug.exceptions import NotFound
 
-from flask_apispec import MethodResource, use_kwargs
+from flask_apispec import MethodResource
 from marshmallow import Schema, fields as ms_fields
 
-from erpnext_client.documents import ERPItem
-
-from ..erpnext import erp_client
 from ..easybeer import easybeer_client
 from ..rest import api_v1
 
@@ -114,29 +110,7 @@ class BeerList(MethodResource):
     Return a list of beers
     """
 
-    @use_kwargs({"item_group": fields.Str()})
-    def get(self, item_group=None):
-        if item_group == "cadeaux":
-            try:
-                return erp_client.query(ERPItem).list(
-                    erp_fields=[
-                        "name",
-                        "description",
-                        "published",
-                        "item_code",
-                        "website_image",
-                        "thumbnail",
-                        "web_item_name",
-                    ],
-                    filters=[
-                        ["Website Item", "published", "=", "1"],
-                        ["Website Item Group", "item_group", "=", item_group],
-                    ],
-                )
-            except Exception:
-                LOGGER.exception("Could not fetch gifts from ERPNext")
-                return []
-
+    def get(self):
         return BeerSchema(many=True).dump(_cached_easybeer_beers())
 
 

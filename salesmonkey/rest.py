@@ -1,8 +1,4 @@
-import functools
-
-import marshmallow
-
-from flask_apispec import FlaskApiSpec, marshal_with, MethodResource
+from flask_apispec import FlaskApiSpec
 
 
 class Api:
