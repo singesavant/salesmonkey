@@ -17,6 +17,15 @@ PRODUIT_CATEGORIE_PERMANENTE_ID = 2981
 PRODUIT_CATEGORIE_EPHEMERE_ID = 2982
 PRODUIT_CATEGORIE_IDS = [PRODUIT_CATEGORIE_PERMANENTE_ID, PRODUIT_CATEGORIE_EPHEMERE_ID]
 
+# A rate-limited call is retried only if EasyBeer asks to wait at most this
+# long. A longer wait (a ban of several minutes) is not slept through inside a
+# web request: the error is raised so that the callers stay away from EasyBeer
+# meanwhile (see product_images.rate_limit_wait_seconds).
+MAX_RETRY_WAIT_SECONDS = 5
+
+# How much of an EasyBeer error answer is written to the logs.
+LOGGED_ERROR_BODY_CHARS = 300
+
 
 class EasyBeerClient:
     def __init__(self, host, username, password):
@@ -47,13 +56,29 @@ class EasyBeerClient:
             )
             self._last_request_at = time_module.monotonic()
             if response.status_code != 429:
+                if response.status_code >= 400:
+                    LOGGER.warning(
+                        "EasyBeer answered %s to %s %s: %s",
+                        response.status_code,
+                        method,
+                        path,
+                        (response.text or "")[:LOGGED_ERROR_BODY_CHARS],
+                    )
                 response.raise_for_status()
                 return response.json()
 
             wait_seconds = 1 + attempt
-            match = re.search(r"Try again in (\d+) seconds", response.text)
+            match = re.search(r"Try again in (\d+) seconds", response.text or "")
             if match:
                 wait_seconds = int(match.group(1))
+            if wait_seconds > MAX_RETRY_WAIT_SECONDS:
+                LOGGER.warning(
+                    "EasyBeer rate limited request to %s, not retrying (asked to wait %ss): %s",
+                    path,
+                    wait_seconds,
+                    (response.text or "")[:LOGGED_ERROR_BODY_CHARS],
+                )
+                break
             LOGGER.warning("EasyBeer rate limited request to %s, retrying in %ss", path, wait_seconds)
             time_module.sleep(wait_seconds)
 

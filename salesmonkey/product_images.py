@@ -5,10 +5,13 @@ This module has no dependency on the Flask application on purpose, so that it
 can be tested without an instance/settings.cfg file.
 """
 
+import logging
 import random
 import re
 import threading
 import time
+
+LOGGER = logging.getLogger(__name__)
 
 LOGO_WEB_MARKER = "logo_web"
 
@@ -146,7 +149,13 @@ class LookupGate:
         self._min_interval_seconds = min_interval_seconds
         self._clock = clock
         self._next_allowed_at = None
+        self._blocked_until = None
         self._lock = threading.Lock()
+
+    def blocked(self):
+        """True while every lookup is refused after block_for (rate limiting)."""
+        with self._lock:
+            return self._blocked_until is not None and self._clock() < self._blocked_until
 
     def acquire(self):
         """True if a lookup can be made now (it is then counted), else False."""
@@ -163,3 +172,89 @@ class LookupGate:
             until = self._clock() + seconds
             if self._next_allowed_at is None or until > self._next_allowed_at:
                 self._next_allowed_at = until
+            if self._blocked_until is None or until > self._blocked_until:
+                self._blocked_until = until
+
+
+class EasyBeerUnavailable(Exception):
+    """
+    EasyBeer is not called right now (it is rate limiting us, or a call failed
+    a moment ago) and there is no previous value to fall back on.
+    """
+
+
+class StaleOnErrorCache:
+    """
+    Keeps one value fetched from EasyBeer, such as the stock list.
+
+    - The value is fetched again only once it is older than fresh_seconds, so a
+      burst of page views makes a single EasyBeer call.
+    - Only one fetch runs at a time: the requests that arrive meanwhile wait
+      for it and then use its result instead of calling EasyBeer too.
+    - When a fetch fails, the last value is returned, so that a failing or
+      rate-limiting EasyBeer does not empty the website, and EasyBeer is left
+      alone for a while: for the delay of a ban when EasyBeer gives one,
+      otherwise for error_retry_seconds. Calling it during a ban could
+      make the ban last longer.
+    - Without any previous value, the error is raised (EasyBeerUnavailable
+      while EasyBeer is being left alone).
+    """
+
+    def __init__(
+        self,
+        fresh_seconds,
+        error_retry_seconds=30,
+        on_rate_limited=None,
+        clock=time.monotonic,
+    ):
+        self._fresh_seconds = fresh_seconds
+        self._error_retry_seconds = error_retry_seconds
+        self._on_rate_limited = on_rate_limited
+        self._clock = clock
+        self._has_value = False
+        self._value = None
+        self._fresh_until = None
+        self._blocked_until = None
+        self._lock = threading.RLock()
+
+    def block_for(self, seconds):
+        """Do not call EasyBeer for the next `seconds` seconds."""
+        with self._lock:
+            until = self._clock() + seconds
+            if self._blocked_until is None or until > self._blocked_until:
+                self._blocked_until = until
+
+    def fetch(self, loader):
+        """Return the value, calling loader() to refresh it when needed."""
+        with self._lock:
+            now = self._clock()
+            if self._has_value and now < self._fresh_until:
+                return self._value
+
+            if self._blocked_until is not None and now < self._blocked_until:
+                if self._has_value:
+                    return self._value
+                raise EasyBeerUnavailable()
+
+            try:
+                value = loader()
+            except Exception as exc:
+                response = getattr(exc, "response", None)
+                wait = rate_limit_wait_seconds(
+                    getattr(response, "status_code", None),
+                    getattr(response, "text", ""),
+                )
+                self.block_for(max(wait, self._error_retry_seconds))
+                if wait and self._on_rate_limited is not None:
+                    self._on_rate_limited(wait)
+                if not self._has_value:
+                    raise
+                LOGGER.warning(
+                    "EasyBeer call failed, using the last known value", exc_info=True
+                )
+                return self._value
+
+            self._value = value
+            self._has_value = True
+            self._fresh_until = self._clock() + self._fresh_seconds
+            return value

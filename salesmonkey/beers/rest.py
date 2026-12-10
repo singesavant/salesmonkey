@@ -13,10 +13,14 @@ from flask_apispec import MethodResource
 from marshmallow import Schema, fields as ms_fields
 
 from ..easybeer import easybeer_client
-from ..product_images import LogoCache, LookupGate, rate_limit_wait_seconds
+from ..product_images import (
+    EasyBeerUnavailable,
+    LogoCache,
+    LookupGate,
+    StaleOnErrorCache,
+    rate_limit_wait_seconds,
+)
 from ..rest import api_v1
-
-from salesmonkey import cache
 
 LOGGER = logging.getLogger(__name__)
 
@@ -37,6 +41,27 @@ _LOGO_CACHE = LogoCache(
     error_retry_seconds=LOGO_CACHE_ERROR_RETRY_SECONDS,
 )
 _LOGO_LOOKUP_GATE = LookupGate(LOGO_LOOKUP_MIN_INTERVAL_SECONDS)
+
+# The stock list (the beers on sale) is fetched from EasyBeer at most once per
+# STOCK_LIST_FRESH_SECONDS, whatever the number of page views. When EasyBeer
+# fails, the last known list keeps being served and EasyBeer is left alone for
+# STOCK_LIST_ERROR_RETRY_SECONDS, or for the whole ban when it is banning us.
+# Flask-Caching is not used for this, as it may not be configured (without
+# CACHE_TYPE it caches nothing).
+STOCK_LIST_FRESH_SECONDS = 60
+STOCK_LIST_ERROR_RETRY_SECONDS = 30
+
+_STOCK_LIST = StaleOnErrorCache(
+    fresh_seconds=STOCK_LIST_FRESH_SECONDS,
+    error_retry_seconds=STOCK_LIST_ERROR_RETRY_SECONDS,
+    on_rate_limited=_LOGO_LOOKUP_GATE.block_for,
+)
+
+
+def _block_easybeer(seconds):
+    """Stop every EasyBeer call made for the beers for `seconds` seconds."""
+    _LOGO_LOOKUP_GATE.block_for(seconds)
+    _STOCK_LIST.block_for(seconds)
 
 
 # The logos that are not known yet are looked up in the background, at the same
@@ -150,7 +175,7 @@ def _logo_web_uri(produit):
                 getattr(response, "status_code", None), getattr(response, "text", "")
             )
             if wait:
-                _LOGO_LOOKUP_GATE.block_for(wait)
+                _block_easybeer(wait)
             if not known:
                 raise
             LOGGER.warning(
@@ -200,7 +225,13 @@ def _start_logo_warmup(produits):
 
 def _list_easybeer_beers():
     try:
-        produits = easybeer_client.list_brasserie_beers()
+        produits = _STOCK_LIST.fetch(easybeer_client.list_brasserie_beers)
+    except EasyBeerUnavailable:
+        LOGGER.warning(
+            "EasyBeer is not called right now (recent error or rate limiting) "
+            "and no beer list is known yet"
+        )
+        return []
     except Exception:
         LOGGER.exception("Could not fetch beers from EasyBeer")
         return []
@@ -238,19 +269,8 @@ def _list_easybeer_beers():
     return beers
 
 
-@cache.memoize(timeout=60)
-def _cached_easybeer_beers():
-    return _list_easybeer_beers()
-
-
 def _find_beer_by_slug(slug):
-    beers = _cached_easybeer_beers()
-    match = next((beer for beer in beers if beer.get("slug") == slug), None)
-    if match:
-        return match
-    # Retry once without cache in case the first EasyBeer call failed/raced.
-    cache.delete_memoized(_cached_easybeer_beers)
-    beers = _cached_easybeer_beers()
+    beers = _list_easybeer_beers()
     return next((beer for beer in beers if beer.get("slug") == slug), None)
 
 
@@ -260,7 +280,7 @@ class BeerList(MethodResource):
     """
 
     def get(self):
-        return BeerSchema(many=True).dump(_cached_easybeer_beers())
+        return BeerSchema(many=True).dump(_list_easybeer_beers())
 
 
 api_v1.register("/beers/", BeerList)
@@ -276,11 +296,27 @@ class BeerDetails(MethodResource):
         if not match:
             raise NotFound
 
+        # While EasyBeer is rate limiting us, or when the product sheet cannot
+        # be fetched, the beer is shown with what the list knows (no
+        # description) rather than answering 404.
+        if _LOGO_LOOKUP_GATE.blocked():
+            LOGGER.warning("EasyBeer is rate limiting us, showing %s without details", slug)
+            return BeerSchema().dump(match)
+
         try:
             produit = easybeer_client.get_produit(match["idProduit"])
-        except Exception:
-            LOGGER.exception("Could not fetch beer detail from EasyBeer for %s", slug)
-            raise NotFound
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            wait = rate_limit_wait_seconds(
+                getattr(response, "status_code", None), getattr(response, "text", "")
+            )
+            if wait:
+                _block_easybeer(wait)
+            LOGGER.exception(
+                "Could not fetch beer detail from EasyBeer for %s, showing it without details",
+                slug,
+            )
+            return BeerSchema().dump(match)
 
         image_uri = easybeer_client.logo_web_url(produit)
         if not image_uri:

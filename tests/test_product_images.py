@@ -17,6 +17,8 @@ is_logo_web_name = product_images.is_logo_web_name
 LogoCache = product_images.LogoCache
 LookupGate = product_images.LookupGate
 rate_limit_wait_seconds = product_images.rate_limit_wait_seconds
+StaleOnErrorCache = product_images.StaleOnErrorCache
+EasyBeerUnavailable = product_images.EasyBeerUnavailable
 
 
 class IsLogoWebNameTest(unittest.TestCase):
@@ -254,6 +256,158 @@ class LookupGateTest(unittest.TestCase):
         self.gate.block_for(10)
         self.clock.now += 100
         self.assertFalse(self.gate.acquire())
+
+    def test_blocked_only_during_a_block(self):
+        self.assertFalse(self.gate.blocked())
+        self.gate.acquire()
+        # The spacing between lookups is not a block.
+        self.assertFalse(self.gate.blocked())
+        self.gate.block_for(300)
+        self.assertTrue(self.gate.blocked())
+        self.clock.now += 301
+        self.assertFalse(self.gate.blocked())
+
+
+class FakeResponse:
+    def __init__(self, status_code, text):
+        self.status_code = status_code
+        self.text = text
+
+
+class FakeHTTPError(Exception):
+    def __init__(self, status_code, text):
+        super().__init__("{0} Client Error".format(status_code))
+        self.response = FakeResponse(status_code, text)
+
+
+BAN_TEXT = "You are currently banned. Try again in 298 seconds"
+
+
+class Loader:
+    """Stands for an EasyBeer call: returns or raises what it is given."""
+
+    def __init__(self):
+        self.calls = 0
+        self.result = None
+        self.error = None
+
+    def __call__(self):
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+class StaleOnErrorCacheTest(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+        self.rate_limited = []
+        self.cache = StaleOnErrorCache(
+            fresh_seconds=60,
+            error_retry_seconds=30,
+            on_rate_limited=self.rate_limited.append,
+            clock=self.clock,
+        )
+        self.loader = Loader()
+
+    def test_first_fetch_calls_easybeer(self):
+        self.loader.result = ["a"]
+        self.assertEqual(self.cache.fetch(self.loader), ["a"])
+        self.assertEqual(self.loader.calls, 1)
+
+    def test_burst_of_page_views_makes_a_single_call(self):
+        self.loader.result = ["a"]
+        for _ in range(20):
+            self.cache.fetch(self.loader)
+        self.assertEqual(self.loader.calls, 1)
+
+    def test_value_is_refreshed_once_too_old(self):
+        self.loader.result = ["a"]
+        self.cache.fetch(self.loader)
+        self.clock.now += 59
+        self.loader.result = ["b"]
+        self.assertEqual(self.cache.fetch(self.loader), ["a"])
+        self.clock.now += 2
+        self.assertEqual(self.cache.fetch(self.loader), ["b"])
+        self.assertEqual(self.loader.calls, 2)
+
+    def test_error_keeps_the_last_value(self):
+        self.loader.result = ["a"]
+        self.cache.fetch(self.loader)
+        self.clock.now += 61
+        self.loader.error = FakeHTTPError(500, "Internal error")
+        self.assertEqual(self.cache.fetch(self.loader), ["a"])
+
+    def test_error_without_value_is_raised(self):
+        self.loader.error = FakeHTTPError(500, "Internal error")
+        with self.assertRaises(FakeHTTPError):
+            self.cache.fetch(self.loader)
+
+    def test_easybeer_is_left_alone_after_an_error(self):
+        self.loader.error = FakeHTTPError(500, "Internal error")
+        with self.assertRaises(FakeHTTPError):
+            self.cache.fetch(self.loader)
+        self.clock.now += 29
+        with self.assertRaises(EasyBeerUnavailable):
+            self.cache.fetch(self.loader)
+        self.assertEqual(self.loader.calls, 1)
+        self.clock.now += 2
+        self.loader.error = None
+        self.loader.result = ["a"]
+        self.assertEqual(self.cache.fetch(self.loader), ["a"])
+        self.assertEqual(self.loader.calls, 2)
+
+    def test_ban_is_waited_out_with_the_last_value(self):
+        self.loader.result = ["a"]
+        self.cache.fetch(self.loader)
+        self.clock.now += 61
+        self.loader.error = FakeHTTPError(400, BAN_TEXT)
+        self.assertEqual(self.cache.fetch(self.loader), ["a"])
+        # During the whole ban: the last list, and no call to EasyBeer.
+        for _ in range(10):
+            self.clock.now += 29
+            self.assertEqual(self.cache.fetch(self.loader), ["a"])
+        self.assertEqual(self.loader.calls, 2)
+        self.clock.now += 10
+        self.loader.error = None
+        self.loader.result = ["b"]
+        self.assertEqual(self.cache.fetch(self.loader), ["b"])
+
+    def test_ban_is_reported_to_the_other_callers(self):
+        self.loader.error = FakeHTTPError(400, BAN_TEXT)
+        with self.assertRaises(FakeHTTPError):
+            self.cache.fetch(self.loader)
+        self.assertEqual(self.rate_limited, [298])
+
+    def test_ordinary_error_is_not_reported_as_rate_limiting(self):
+        self.loader.error = FakeHTTPError(500, "Internal error")
+        with self.assertRaises(FakeHTTPError):
+            self.cache.fetch(self.loader)
+        self.assertEqual(self.rate_limited, [])
+
+    def test_block_for_from_outside(self):
+        # A ban seen by another call (a logo lookup) also stops the stock list.
+        self.loader.result = ["a"]
+        self.cache.fetch(self.loader)
+        self.cache.block_for(300)
+        self.clock.now += 100
+        self.assertEqual(self.cache.fetch(self.loader), ["a"])
+        self.assertEqual(self.loader.calls, 1)
+        self.clock.now += 201
+        self.cache.fetch(self.loader)
+        self.assertEqual(self.loader.calls, 2)
+
+    def test_block_without_value_raises_unavailable(self):
+        self.cache.block_for(300)
+        with self.assertRaises(EasyBeerUnavailable):
+            self.cache.fetch(self.loader)
+        self.assertEqual(self.loader.calls, 0)
+
+    def test_an_empty_list_is_a_value(self):
+        self.loader.result = []
+        self.assertEqual(self.cache.fetch(self.loader), [])
+        self.cache.fetch(self.loader)
+        self.assertEqual(self.loader.calls, 1)
 
 
 class RateLimitWaitSecondsTest(unittest.TestCase):
