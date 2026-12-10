@@ -17,6 +17,11 @@ from salesmonkey import cache
 
 LOGGER = logging.getLogger(__name__)
 
+# How long the "logo_web" lookup of a beer is kept in cache. A missing logo is
+# kept for less time so that a logo freshly added in EasyBeer shows up quickly.
+LOGO_CACHE_FOUND_SECONDS = 60 * 60
+LOGO_CACHE_MISSING_SECONDS = 5 * 60
+
 
 def slugify(value):
     if not value:
@@ -57,14 +62,14 @@ def _ref_payload(value):
     }
 
 
-def _beer_from_produit(produit, detailed=False):
+def _beer_from_produit(produit, image_uri, detailed=False):
     nom = produit.get("nom") or produit.get("nomCommercial") or produit.get("libelle")
     beer = {
         "idProduit": produit.get("idProduit"),
         "nom": nom,
         "nomCommercial": produit.get("nomCommercial"),
         "slug": slugify(nom),
-        "imageUri": easybeer_client.absolute_image_url(produit.get("imageUri")),
+        "imageUri": image_uri,
         "degreAlcool": produit.get("degreAlcool"),
         "categorie": _ref_payload(produit.get("categorie")),
         "type": _ref_payload(produit.get("type")),
@@ -77,6 +82,34 @@ def _beer_from_produit(produit, detailed=False):
     return beer
 
 
+def _logo_web_uri(produit):
+    """
+    Absolute URL of the "logo_web" image of a beer, or None if it has none.
+
+    The stock list does not always carry the images linked to a product, so
+    when it does not, the product sheet is fetched from EasyBeer. The result is
+    cached per product to avoid one EasyBeer call per beer on every request.
+    A failed lookup raises and is never cached.
+    """
+    cache_key = "beer-logo-web-{0}".format(produit["idProduit"])
+    cached = cache.get(cache_key)
+    if cached is not None:
+        # An empty string means "looked up, no logo".
+        return cached or None
+
+    fiche = produit
+    if not (produit.get("images") or produit.get("imagesUrl")):
+        fiche = easybeer_client.get_produit(produit["idProduit"])
+
+    image_uri = easybeer_client.logo_web_url(fiche)
+    cache.set(
+        cache_key,
+        image_uri or "",
+        timeout=LOGO_CACHE_FOUND_SECONDS if image_uri else LOGO_CACHE_MISSING_SECONDS,
+    )
+    return image_uri
+
+
 def _list_easybeer_beers():
     try:
         produits = easybeer_client.list_brasserie_beers()
@@ -84,7 +117,24 @@ def _list_easybeer_beers():
         LOGGER.exception("Could not fetch beers from EasyBeer")
         return []
 
-    beers = [_beer_from_produit(produit) for produit in produits]
+    beers = []
+    for produit in produits:
+        try:
+            image_uri = _logo_web_uri(produit)
+        except Exception:
+            LOGGER.exception(
+                "Could not fetch the logo of beer %s from EasyBeer",
+                produit.get("idProduit"),
+            )
+            continue
+
+        # Beers without a "logo_web" image are not published on the website.
+        if not image_uri:
+            LOGGER.debug("Beer %s has no logo_web image, skipping", produit.get("idProduit"))
+            continue
+
+        beers.append(_beer_from_produit(produit, image_uri))
+
     beers.sort(key=lambda beer: (beer.get("nom") or "").lower())
     return beers
 
@@ -133,7 +183,14 @@ class BeerDetails(MethodResource):
             LOGGER.exception("Could not fetch beer detail from EasyBeer for %s", slug)
             raise NotFound
 
-        return BeerSchema().dump(_beer_from_produit(produit, detailed=True))
+        image_uri = easybeer_client.logo_web_url(produit)
+        if not image_uri:
+            LOGGER.info("Beer %s has no logo_web image, not found", slug)
+            raise NotFound
+
+        return BeerSchema().dump(
+            _beer_from_produit(produit, image_uri, detailed=True)
+        )
 
 
 api_v1.register("/beers/<slug>", BeerDetails)

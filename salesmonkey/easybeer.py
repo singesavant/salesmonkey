@@ -7,6 +7,7 @@ import requests
 from requests.auth import HTTPBasicAuth
 
 from salesmonkey import app
+from salesmonkey.product_images import find_logo_web_uri
 
 LOGGER = logging.getLogger(__name__)
 
@@ -155,6 +156,12 @@ class EasyBeerClient:
         if image_uri.startswith("http://") or image_uri.startswith("https://"):
             return image_uri
         return "{0}/{1}".format(self.host, image_uri.lstrip("/"))
+
+    def logo_web_url(self, produit):
+        """
+        Absolute URL of the "logo_web" image linked to a product, or None.
+        """
+        return self.absolute_image_url(find_logo_web_uri(produit))
 
     def is_dealer_type(self, client_type):
         if not client_type:
