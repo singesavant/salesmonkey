@@ -14,6 +14,9 @@ _spec.loader.exec_module(product_images)
 
 find_logo_web_uri = product_images.find_logo_web_uri
 is_logo_web_name = product_images.is_logo_web_name
+LogoCache = product_images.LogoCache
+LookupGate = product_images.LookupGate
+rate_limit_wait_seconds = product_images.rate_limit_wait_seconds
 
 
 class IsLogoWebNameTest(unittest.TestCase):
@@ -122,6 +125,155 @@ class FindLogoWebUriTest(unittest.TestCase):
             "imagesUrl": ["https://api.test/files/logo_web.png"],
         }
         self.assertEqual(find_logo_web_uri(produit), "/files/from-images")
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+class LogoCacheTest(unittest.TestCase):
+    def make_cache(self, jitter=0.0):
+        self.clock = FakeClock()
+        return LogoCache(
+            found_seconds=3600,
+            missing_seconds=600,
+            error_retry_seconds=30,
+            clock=self.clock,
+            jitter=lambda: jitter,
+        )
+
+    def test_unknown_key(self):
+        cache = self.make_cache()
+        self.assertEqual(cache.get(1), (False, None))
+        self.assertEqual(cache.get_stale(1), (False, None))
+
+    def test_found_logo_is_fresh_then_expires(self):
+        cache = self.make_cache()
+        cache.set(1, "https://x/logo_web.png")
+        self.clock.now += 3599
+        self.assertEqual(cache.get(1), (True, "https://x/logo_web.png"))
+        self.clock.now += 2
+        self.assertEqual(cache.get(1), (False, None))
+
+    def test_missing_logo_is_cached_for_less_time(self):
+        cache = self.make_cache()
+        cache.set(1, None)
+        self.clock.now += 599
+        self.assertEqual(cache.get(1), (True, None))
+        self.clock.now += 2
+        self.assertEqual(cache.get(1), (False, None))
+
+    def test_jitter_adds_up_to_fifty_percent(self):
+        cache = self.make_cache(jitter=1.0)
+        cache.set(1, None)
+        self.clock.now += 899
+        self.assertEqual(cache.get(1), (True, None))
+        self.clock.now += 2
+        self.assertEqual(cache.get(1), (False, None))
+
+    def test_expired_value_is_still_available_as_stale(self):
+        cache = self.make_cache()
+        cache.set(1, "https://x/logo_web.png")
+        self.clock.now += 10000
+        self.assertEqual(cache.get(1), (False, None))
+        self.assertEqual(cache.get_stale(1), (True, "https://x/logo_web.png"))
+
+    def test_stale_value_can_be_none(self):
+        cache = self.make_cache()
+        cache.set(1, None)
+        self.clock.now += 10000
+        self.assertEqual(cache.get_stale(1), (True, None))
+
+    def test_failed_lookup_is_remembered_for_a_short_while(self):
+        cache = self.make_cache()
+        self.assertFalse(cache.recently_failed(1))
+        cache.mark_failed(1)
+        self.assertTrue(cache.recently_failed(1))
+        self.assertFalse(cache.recently_failed(2))
+        self.clock.now += 29
+        self.assertTrue(cache.recently_failed(1))
+        self.clock.now += 2
+        self.assertFalse(cache.recently_failed(1))
+
+    def test_failure_does_not_touch_the_stored_value(self):
+        cache = self.make_cache()
+        cache.set(1, "https://x/logo_web.png")
+        self.clock.now += 10000
+        cache.mark_failed(1)
+        self.assertEqual(cache.get_stale(1), (True, "https://x/logo_web.png"))
+
+    def test_entries_are_independent(self):
+        cache = self.make_cache()
+        cache.set(1, "https://x/a.png")
+        cache.set(2, None)
+        self.assertEqual(cache.get(1), (True, "https://x/a.png"))
+        self.assertEqual(cache.get(2), (True, None))
+
+
+class LookupGateTest(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+        self.gate = LookupGate(min_interval_seconds=1.0, clock=self.clock)
+
+    def test_first_lookup_is_allowed(self):
+        self.assertTrue(self.gate.acquire())
+
+    def test_lookups_are_spread_out(self):
+        self.assertTrue(self.gate.acquire())
+        self.assertFalse(self.gate.acquire())
+        self.clock.now += 0.9
+        self.assertFalse(self.gate.acquire())
+        self.clock.now += 0.2
+        self.assertTrue(self.gate.acquire())
+
+    def test_a_burst_only_lets_one_lookup_through(self):
+        allowed = [self.gate.acquire() for _ in range(15)]
+        self.assertEqual(allowed.count(True), 1)
+
+    def test_refused_attempts_do_not_push_the_next_one_back(self):
+        self.assertTrue(self.gate.acquire())
+        for _ in range(10):
+            self.clock.now += 0.09
+            self.gate.acquire()
+        self.clock.now += 0.2
+        self.assertTrue(self.gate.acquire())
+
+    def test_block_for_refuses_everything_meanwhile(self):
+        self.gate.block_for(300)
+        self.clock.now += 299
+        self.assertFalse(self.gate.acquire())
+        self.clock.now += 2
+        self.assertTrue(self.gate.acquire())
+
+    def test_a_short_block_does_not_shorten_a_longer_one(self):
+        self.gate.block_for(300)
+        self.gate.block_for(10)
+        self.clock.now += 100
+        self.assertFalse(self.gate.acquire())
+
+
+class RateLimitWaitSecondsTest(unittest.TestCase):
+    def test_ban_message_gives_the_wait(self):
+        text = (
+            "Limit of 10 requests per second reached. "
+            "You are currently banned. Try again in 298 seconds"
+        )
+        self.assertEqual(rate_limit_wait_seconds(400, text), 298)
+
+    def test_wait_is_capped(self):
+        self.assertEqual(rate_limit_wait_seconds(400, "Try again in 99999 seconds"), 600)
+
+    def test_too_many_requests_without_a_delay(self):
+        self.assertEqual(rate_limit_wait_seconds(429, "Too many requests"), 10)
+
+    def test_unrelated_errors_do_not_block(self):
+        self.assertEqual(rate_limit_wait_seconds(500, "Internal error"), 0)
+        self.assertEqual(rate_limit_wait_seconds(404, ""), 0)
+        self.assertEqual(rate_limit_wait_seconds(None, None), 0)
 
 
 if __name__ == "__main__":

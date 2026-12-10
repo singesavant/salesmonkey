@@ -3,6 +3,8 @@ from __future__ import unicode_literals
 
 import logging
 import re
+import threading
+import time
 import unicodedata
 
 from werkzeug.exceptions import NotFound
@@ -11,16 +13,43 @@ from flask_apispec import MethodResource
 from marshmallow import Schema, fields as ms_fields
 
 from ..easybeer import easybeer_client
+from ..product_images import LogoCache, LookupGate, rate_limit_wait_seconds
 from ..rest import api_v1
 
 from salesmonkey import cache
 
 LOGGER = logging.getLogger(__name__)
 
-# How long the "logo_web" lookup of a beer is kept in cache. A missing logo is
-# kept for less time so that a logo freshly added in EasyBeer shows up quickly.
+# How long the "logo_web" lookup of a beer is kept (each duration gets a random
+# extra of up to 50%, see LogoCache). A missing logo is kept for less time so
+# that a logo freshly added in EasyBeer shows up quickly.
 LOGO_CACHE_FOUND_SECONDS = 60 * 60
-LOGO_CACHE_MISSING_SECONDS = 5 * 60
+LOGO_CACHE_MISSING_SECONDS = 10 * 60
+LOGO_CACHE_ERROR_RETRY_SECONDS = 30
+
+# EasyBeer bans the API user for several minutes when it receives too many
+# requests in a short time. The logos are looked up at most once per second.
+LOGO_LOOKUP_MIN_INTERVAL_SECONDS = 1.0
+
+_LOGO_CACHE = LogoCache(
+    found_seconds=LOGO_CACHE_FOUND_SECONDS,
+    missing_seconds=LOGO_CACHE_MISSING_SECONDS,
+    error_retry_seconds=LOGO_CACHE_ERROR_RETRY_SECONDS,
+)
+_LOGO_LOOKUP_GATE = LookupGate(LOGO_LOOKUP_MIN_INTERVAL_SECONDS)
+
+
+# The logos that are not known yet are looked up in the background, at the same
+# pace, so that the list is complete shortly after a start even with little
+# traffic. A beer is waited for at most this many times (one wait per interval).
+LOGO_WARMUP_MAX_WAITS = 60
+
+_warmup_lock = threading.Lock()
+_warmup_running = False
+
+
+class LogoLookupDeferred(Exception):
+    """The logo of a beer is not known yet and is not looked up right now."""
 
 
 def slugify(value):
@@ -86,28 +115,87 @@ def _logo_web_uri(produit):
     """
     Absolute URL of the "logo_web" image of a beer, or None if it has none.
 
-    The stock list does not always carry the images linked to a product, so
-    when it does not, the product sheet is fetched from EasyBeer. The result is
-    cached per product to avoid one EasyBeer call per beer on every request.
-    A failed lookup raises and is never cached.
+    The stock list does not carry the images linked to a product, so the
+    product sheet is fetched from EasyBeer (one call per beer). To stay under
+    EasyBeer's rate limit, the result is kept in an in-process cache and the
+    lookups are spread out: when one is not allowed right now, the last known
+    value is returned, or LogoLookupDeferred is raised if there is none (the
+    beer is then left out until a later request). The same goes after a failed
+    call, which also makes every lookup wait if EasyBeer says it is rate
+    limiting us.
     """
-    cache_key = "beer-logo-web-{0}".format(produit["idProduit"])
-    cached = cache.get(cache_key)
-    if cached is not None:
-        # An empty string means "looked up, no logo".
-        return cached or None
+    id_produit = produit["idProduit"]
+    fresh, image_uri = _LOGO_CACHE.get(id_produit)
+    if fresh:
+        return image_uri
+
+    known, stale_image_uri = _LOGO_CACHE.get_stale(id_produit)
+    needs_call = not (produit.get("images") or produit.get("imagesUrl"))
+
+    if needs_call and (
+        _LOGO_CACHE.recently_failed(id_produit) or not _LOGO_LOOKUP_GATE.acquire()
+    ):
+        if known:
+            return stale_image_uri
+        raise LogoLookupDeferred(id_produit)
 
     fiche = produit
-    if not (produit.get("images") or produit.get("imagesUrl")):
-        fiche = easybeer_client.get_produit(produit["idProduit"])
+    if needs_call:
+        try:
+            fiche = easybeer_client.get_produit(id_produit)
+        except Exception as exc:
+            _LOGO_CACHE.mark_failed(id_produit)
+            response = getattr(exc, "response", None)
+            wait = rate_limit_wait_seconds(
+                getattr(response, "status_code", None), getattr(response, "text", "")
+            )
+            if wait:
+                _LOGO_LOOKUP_GATE.block_for(wait)
+            if not known:
+                raise
+            LOGGER.warning(
+                "EasyBeer lookup failed for beer %s, using its last known logo",
+                id_produit,
+                exc_info=True,
+            )
+            return stale_image_uri
 
     image_uri = easybeer_client.logo_web_url(fiche)
-    cache.set(
-        cache_key,
-        image_uri or "",
-        timeout=LOGO_CACHE_FOUND_SECONDS if image_uri else LOGO_CACHE_MISSING_SECONDS,
-    )
+    _LOGO_CACHE.set(id_produit, image_uri)
     return image_uri
+
+
+def _warm_logos(produits):
+    """Look up, one at a time, the logos that are not known yet (thread body)."""
+    global _warmup_running
+    try:
+        for produit in produits:
+            for _ in range(LOGO_WARMUP_MAX_WAITS):
+                try:
+                    _logo_web_uri(produit)
+                    break
+                except LogoLookupDeferred:
+                    time.sleep(LOGO_LOOKUP_MIN_INTERVAL_SECONDS)
+                except Exception:
+                    LOGGER.exception(
+                        "Could not fetch the logo of beer %s from EasyBeer",
+                        produit.get("idProduit"),
+                    )
+                    break
+    finally:
+        with _warmup_lock:
+            _warmup_running = False
+
+
+def _start_logo_warmup(produits):
+    global _warmup_running
+    with _warmup_lock:
+        if _warmup_running:
+            return
+        _warmup_running = True
+    threading.Thread(
+        target=_warm_logos, args=(produits,), name="beer-logo-warmup", daemon=True
+    ).start()
 
 
 def _list_easybeer_beers():
@@ -118,9 +206,17 @@ def _list_easybeer_beers():
         return []
 
     beers = []
+    deferred = []
     for produit in produits:
         try:
             image_uri = _logo_web_uri(produit)
+        except LogoLookupDeferred:
+            LOGGER.debug(
+                "Logo of beer %s not looked up yet, leaving it out for now",
+                produit.get("idProduit"),
+            )
+            deferred.append(produit)
+            continue
         except Exception:
             LOGGER.exception(
                 "Could not fetch the logo of beer %s from EasyBeer",
@@ -134,6 +230,9 @@ def _list_easybeer_beers():
             continue
 
         beers.append(_beer_from_produit(produit, image_uri))
+
+    if deferred:
+        _start_logo_warmup(deferred)
 
     beers.sort(key=lambda beer: (beer.get("nom") or "").lower())
     return beers
