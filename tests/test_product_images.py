@@ -19,6 +19,7 @@ LookupGate = product_images.LookupGate
 rate_limit_wait_seconds = product_images.rate_limit_wait_seconds
 StaleOnErrorCache = product_images.StaleOnErrorCache
 EasyBeerUnavailable = product_images.EasyBeerUnavailable
+produits_of_categorie = product_images.produits_of_categorie
 
 
 class IsLogoWebNameTest(unittest.TestCase):
@@ -428,6 +429,44 @@ class RateLimitWaitSecondsTest(unittest.TestCase):
         self.assertEqual(rate_limit_wait_seconds(500, "Internal error"), 0)
         self.assertEqual(rate_limit_wait_seconds(404, ""), 0)
         self.assertEqual(rate_limit_wait_seconds(None, None), 0)
+
+
+def produit(id_produit, libelle=None, **extra):
+    p = {"idProduit": id_produit, "nom": "P%s" % id_produit}
+    if libelle is not None:
+        p["categorie"] = {"id": 1, "libelle": libelle}
+    p.update(extra)
+    return p
+
+
+class ProduitsOfCategorieTest(unittest.TestCase):
+    def test_keeps_only_the_category(self):
+        produits = [produit(1, "Packs"), produit(2, "Permanente"), produit(3, "Packs")]
+        self.assertEqual(
+            [p["idProduit"] for p in produits_of_categorie(produits, "Packs")], [1, 3]
+        )
+
+    def test_name_ignores_case_and_spaces(self):
+        produits = [produit(1, " packs "), produit(2, "PACKS")]
+        self.assertEqual(len(produits_of_categorie(produits, "Packs")), 2)
+
+    def test_leaves_out_deleted_products(self):
+        produits = [produit(1, "Packs", supprime=True), produit(2, "Packs", supprime=False)]
+        self.assertEqual(
+            [p["idProduit"] for p in produits_of_categorie(produits, "Packs")], [2]
+        )
+
+    def test_products_without_category(self):
+        produits = [produit(1), produit(2, None, categorie=None), {"categorie": "Packs"}, None]
+        self.assertEqual(produits_of_categorie(produits, "Packs"), [])
+
+    def test_empty_or_missing_list(self):
+        self.assertEqual(produits_of_categorie([], "Packs"), [])
+        self.assertEqual(produits_of_categorie(None, "Packs"), [])
+
+    def test_other_names_do_not_match(self):
+        produits = [produit(1, "Pack"), produit(2, "Packs cadeaux")]
+        self.assertEqual(produits_of_categorie(produits, "Packs"), [])
 
 
 if __name__ == "__main__":

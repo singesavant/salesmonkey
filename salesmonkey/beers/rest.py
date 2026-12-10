@@ -51,20 +51,30 @@ _LOGO_LOOKUP_GATE = LookupGate(LOGO_LOOKUP_MIN_INTERVAL_SECONDS)
 # STOCK_LIST_ERROR_RETRY_SECONDS, or for the whole ban when it is banning us.
 # Flask-Caching is not used for this, as it may not be configured (without
 # CACHE_TYPE it caches nothing).
+# A ban seen by any EasyBeer call stops all of them (see _block_easybeer).
 STOCK_LIST_FRESH_SECONDS = 60
 STOCK_LIST_ERROR_RETRY_SECONDS = 30
 
 _STOCK_LIST = StaleOnErrorCache(
     fresh_seconds=STOCK_LIST_FRESH_SECONDS,
     error_retry_seconds=STOCK_LIST_ERROR_RETRY_SECONDS,
-    on_rate_limited=_LOGO_LOOKUP_GATE.block_for,
+    on_rate_limited=lambda seconds: _block_easybeer(seconds),
+)
+
+# The packs (gift boxes) are not kept in stock: their list comes from the list
+# of all the products, kept the same way as the stock list.
+_PACK_LIST = StaleOnErrorCache(
+    fresh_seconds=STOCK_LIST_FRESH_SECONDS,
+    error_retry_seconds=STOCK_LIST_ERROR_RETRY_SECONDS,
+    on_rate_limited=lambda seconds: _block_easybeer(seconds),
 )
 
 
 def _block_easybeer(seconds):
-    """Stop every EasyBeer call made for the beers for `seconds` seconds."""
+    """Stop every EasyBeer call made for the beers and packs for `seconds` seconds."""
     _LOGO_LOOKUP_GATE.block_for(seconds)
     _STOCK_LIST.block_for(seconds)
+    _PACK_LIST.block_for(seconds)
 
 
 # The logos that are not known yet, or are due for a refresh, are looked up in
@@ -72,7 +82,12 @@ def _block_easybeer(seconds):
 # a start and stays up to date even with little traffic. A beer is waited for at most this many times (one wait per interval).
 LOGO_WARMUP_MAX_WAITS = 60
 
+# Products waiting for a background lookup (by idProduit), in order, shared by
+# the beers and the packs so that a request for one list does not make the
+# other one wait for its next request.
 _warmup_lock = threading.Lock()
+_warmup_queue = []
+_warmup_queued_ids = set()
 _warmup_running = False
 
 
@@ -202,14 +217,29 @@ def _logo_web_uri(produit, in_background=False):
     return image_uri
 
 
-def _warm_logos(produits):
+def _next_warmup_produit():
+    """The next product to look up in the background, or None when done."""
+    global _warmup_running
+    with _warmup_lock:
+        if not _warmup_queue:
+            _warmup_running = False
+            return None
+        produit = _warmup_queue.pop(0)
+        _warmup_queued_ids.discard(produit["idProduit"])
+        return produit
+
+
+def _warm_logos():
     """
     Look up, one at a time, the logos that are not known yet or are due for a
     refresh (thread body).
     """
     global _warmup_running
     try:
-        for produit in produits:
+        while True:
+            produit = _next_warmup_produit()
+            if produit is None:
+                return
             for _ in range(LOGO_WARMUP_MAX_WAITS):
                 try:
                     _logo_web_uri(produit, in_background=True)
@@ -218,67 +248,88 @@ def _warm_logos(produits):
                     time.sleep(LOGO_LOOKUP_MIN_INTERVAL_SECONDS)
                 except Exception:
                     LOGGER.exception(
-                        "Could not fetch the logo of beer %s from EasyBeer",
+                        "Could not fetch the logo of product %s from EasyBeer",
                         produit.get("idProduit"),
                     )
                     break
-    finally:
+    except BaseException:
         with _warmup_lock:
             _warmup_running = False
+        raise
 
 
 def _start_logo_warmup(produits):
+    """Queue products for a background lookup, starting the thread if needed."""
     global _warmup_running
     with _warmup_lock:
-        if _warmup_running:
+        for produit in produits:
+            if produit["idProduit"] not in _warmup_queued_ids:
+                _warmup_queued_ids.add(produit["idProduit"])
+                _warmup_queue.append(produit)
+        if _warmup_running or not _warmup_queue:
             return
         _warmup_running = True
-    threading.Thread(
-        target=_warm_logos, args=(produits,), name="beer-logo-warmup", daemon=True
-    ).start()
+    threading.Thread(target=_warm_logos, name="beer-logo-warmup", daemon=True).start()
 
 
 def _list_easybeer_beers():
+    return _list_published_produits(_STOCK_LIST, easybeer_client.list_brasserie_beers, "beer")
+
+
+def _list_easybeer_packs():
+    return _list_published_produits(_PACK_LIST, easybeer_client.list_packs, "pack")
+
+
+def _list_published_produits(produit_list, loader, kind):
+    """
+    The products of a list (beers or packs) to show on the website: those with
+    a "logo_web" image, sorted by name.
+    """
     try:
-        produits = _STOCK_LIST.fetch(easybeer_client.list_brasserie_beers)
+        produits = produit_list.fetch(loader)
     except EasyBeerUnavailable:
         LOGGER.warning(
             "EasyBeer is not called right now (recent error or rate limiting) "
-            "and no beer list is known yet"
+            "and no %s list is known yet",
+            kind,
         )
         return []
     except Exception:
-        LOGGER.exception("Could not fetch beers from EasyBeer")
+        LOGGER.exception("Could not fetch the %s list from EasyBeer", kind)
         return []
 
-    beers = []
+    published = []
     deferred = []
     for produit in produits:
         try:
             image_uri = _logo_web_uri(produit)
         except LogoLookupDeferred:
             LOGGER.debug(
-                "Logo of beer %s not looked up yet, leaving it out for now",
+                "Logo of %s %s not looked up yet, leaving it out for now",
+                kind,
                 produit.get("idProduit"),
             )
             deferred.append(produit)
             continue
         except Exception:
             LOGGER.exception(
-                "Could not fetch the logo of beer %s from EasyBeer",
+                "Could not fetch the logo of %s %s from EasyBeer",
+                kind,
                 produit.get("idProduit"),
             )
             continue
 
-        # Beers without a "logo_web" image are not published on the website.
+        # Products without a "logo_web" image are not published on the website.
         if not image_uri:
-            LOGGER.debug("Beer %s has no logo_web image, skipping", produit.get("idProduit"))
+            LOGGER.debug(
+                "%s %s has no logo_web image, skipping", kind, produit.get("idProduit")
+            )
             continue
 
-        beers.append(_beer_from_produit(produit, image_uri))
+        published.append(_beer_from_produit(produit, image_uri))
 
-    # Beers served with a logo that is due for a refresh are refreshed in the
-    # background too, so that a removed logo is noticed even with little
+    # Products served with a logo that is due for a refresh are refreshed in
+    # the background too, so that a removed logo is noticed even with little
     # traffic.
     due = [
         produit
@@ -288,13 +339,18 @@ def _list_easybeer_beers():
     if deferred or due:
         _start_logo_warmup(deferred + due)
 
-    beers.sort(key=lambda beer: (beer.get("nom") or "").lower())
-    return beers
+    published.sort(key=lambda produit: (produit.get("nom") or "").lower())
+    return published
 
 
 def _find_beer_by_slug(slug):
-    beers = _list_easybeer_beers()
-    return next((beer for beer in beers if beer.get("slug") == slug), None)
+    """A beer, or else a pack, by its slug: both use the same detail page."""
+    for list_produits in (_list_easybeer_beers, _list_easybeer_packs):
+        produits = list_produits()
+        match = next((produit for produit in produits if produit.get("slug") == slug), None)
+        if match:
+            return match
+    return None
 
 
 class BeerList(MethodResource):
@@ -307,6 +363,19 @@ class BeerList(MethodResource):
 
 
 api_v1.register("/beers/", BeerList)
+
+
+class PackList(MethodResource):
+    """
+    Return the list of packs (gift boxes), in the same format as the beers.
+    Their details are given by /beers/<slug>.
+    """
+
+    def get(self):
+        return BeerSchema(many=True).dump(_list_easybeer_packs())
+
+
+api_v1.register("/packs/", PackList)
 
 
 class BeerDetails(MethodResource):

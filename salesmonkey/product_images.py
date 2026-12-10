@@ -52,6 +52,27 @@ def find_logo_web_uri(produit):
     return None
 
 
+def produits_of_categorie(produits, libelle):
+    """
+    The products of a category, given by its name (case and surrounding
+    spaces ignored), leaving out the products deleted in EasyBeer.
+
+    The products are those of EasyBeer's list of all products, where each one
+    carries its category as {"id": ..., "libelle": ...}.
+    """
+    wanted = (libelle or "").strip().lower()
+    selected = []
+    for produit in produits or []:
+        if not isinstance(produit, dict) or produit.get("supprime"):
+            continue
+        categorie = produit.get("categorie")
+        if not isinstance(categorie, dict):
+            continue
+        if (categorie.get("libelle") or "").strip().lower() == wanted:
+            selected.append(produit)
+    return selected
+
+
 class LogoCache:
     """
     Small in-process cache of the logo_web lookup of each product.

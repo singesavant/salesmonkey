@@ -7,7 +7,7 @@ import requests
 from requests.auth import HTTPBasicAuth
 
 from salesmonkey import app
-from salesmonkey.product_images import find_logo_web_uri
+from salesmonkey.product_images import find_logo_web_uri, produits_of_categorie
 
 LOGGER = logging.getLogger(__name__)
 
@@ -16,6 +16,10 @@ ENTREPOT_BRASSERIE_ID = 2770
 PRODUIT_CATEGORIE_PERMANENTE_ID = 2981
 PRODUIT_CATEGORIE_EPHEMERE_ID = 2982
 PRODUIT_CATEGORIE_IDS = [PRODUIT_CATEGORIE_PERMANENTE_ID, PRODUIT_CATEGORIE_EPHEMERE_ID]
+
+# The packs are products of this category. They are not kept in stock, so they
+# are taken from the list of all the products rather than from the stock.
+PRODUIT_CATEGORIE_PACKS_LIBELLE = "Packs"
 
 # A rate-limited call is retried only if EasyBeer asks to wait at most this
 # long. A longer wait (a ban of several minutes) is not slept through inside a
@@ -213,6 +217,15 @@ class EasyBeerClient:
     def list_brasserie_beers(self):
         consolidation = self.list_stock_produits()
         return self.unique_stock_produits(consolidation)
+
+    def list_all_produits(self):
+        """Every product (all categories), without their images."""
+        return self._request("GET", "/parametres/produit/liste/all") or []
+
+    def list_packs(self):
+        return produits_of_categorie(
+            self.list_all_produits(), PRODUIT_CATEGORIE_PACKS_LIBELLE
+        )
 
 
 easybeer_client = EasyBeerClient(
