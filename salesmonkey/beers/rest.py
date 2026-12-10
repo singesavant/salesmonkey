@@ -25,10 +25,13 @@ from ..rest import api_v1
 LOGGER = logging.getLogger(__name__)
 
 # How long the "logo_web" lookup of a beer is kept (each duration gets a random
-# extra of up to 50%, see LogoCache). A missing logo is kept for less time so
-# that a logo freshly added in EasyBeer shows up quickly.
-LOGO_CACHE_FOUND_SECONDS = 60 * 60
-LOGO_CACHE_MISSING_SECONDS = 10 * 60
+# extra of up to 50%, see LogoCache). It is short both ways: a logo added in
+# EasyBeer must show up quickly, and a beer whose logo was removed must leave
+# the website quickly rather than be shown with a broken image. The lookups
+# are refreshed in the background, one per second (about 15 calls every
+# 5 minutes for 15 beers, far below EasyBeer's limit).
+LOGO_CACHE_FOUND_SECONDS = 5 * 60
+LOGO_CACHE_MISSING_SECONDS = 5 * 60
 LOGO_CACHE_ERROR_RETRY_SECONDS = 30
 
 # EasyBeer bans the API user for several minutes when it receives too many
@@ -64,9 +67,9 @@ def _block_easybeer(seconds):
     _STOCK_LIST.block_for(seconds)
 
 
-# The logos that are not known yet are looked up in the background, at the same
-# pace, so that the list is complete shortly after a start even with little
-# traffic. A beer is waited for at most this many times (one wait per interval).
+# The logos that are not known yet, or are due for a refresh, are looked up in
+# the background, at the same pace, so that the list is complete shortly after
+# a start and stays up to date even with little traffic. A beer is waited for at most this many times (one wait per interval).
 LOGO_WARMUP_MAX_WAITS = 60
 
 _warmup_lock = threading.Lock()
@@ -136,7 +139,7 @@ def _beer_from_produit(produit, image_uri, detailed=False):
     return beer
 
 
-def _logo_web_uri(produit):
+def _logo_web_uri(produit, in_background=False):
     """
     Absolute URL of the "logo_web" image of a beer, or None if it has none.
 
@@ -148,6 +151,10 @@ def _logo_web_uri(produit):
     beer is then left out until a later request). The same goes after a failed
     call, which also makes every lookup wait if EasyBeer says it is rate
     limiting us.
+
+    With in_background=True (the background refresh), a lookup that is not
+    allowed right now raises LogoLookupDeferred even when a value is known, so
+    that the caller waits for its turn and the value does get refreshed.
     """
     id_produit = produit["idProduit"]
     fresh, image_uri = _LOGO_CACHE.get(id_produit)
@@ -157,10 +164,15 @@ def _logo_web_uri(produit):
     known, stale_image_uri = _LOGO_CACHE.get_stale(id_produit)
     needs_call = not (produit.get("images") or produit.get("imagesUrl"))
 
-    if needs_call and (
-        _LOGO_CACHE.recently_failed(id_produit) or not _LOGO_LOOKUP_GATE.acquire()
-    ):
+    if needs_call and _LOGO_CACHE.recently_failed(id_produit):
         if known:
+            return stale_image_uri
+        raise LogoLookupDeferred(id_produit)
+
+    if needs_call and not _LOGO_LOOKUP_GATE.acquire():
+        # A web request makes do with the last known logo; the background
+        # refresh waits for its turn instead, so that it does refresh it.
+        if known and not in_background:
             return stale_image_uri
         raise LogoLookupDeferred(id_produit)
 
@@ -191,13 +203,16 @@ def _logo_web_uri(produit):
 
 
 def _warm_logos(produits):
-    """Look up, one at a time, the logos that are not known yet (thread body)."""
+    """
+    Look up, one at a time, the logos that are not known yet or are due for a
+    refresh (thread body).
+    """
     global _warmup_running
     try:
         for produit in produits:
             for _ in range(LOGO_WARMUP_MAX_WAITS):
                 try:
-                    _logo_web_uri(produit)
+                    _logo_web_uri(produit, in_background=True)
                     break
                 except LogoLookupDeferred:
                     time.sleep(LOGO_LOOKUP_MIN_INTERVAL_SECONDS)
@@ -262,8 +277,16 @@ def _list_easybeer_beers():
 
         beers.append(_beer_from_produit(produit, image_uri))
 
-    if deferred:
-        _start_logo_warmup(deferred)
+    # Beers served with a logo that is due for a refresh are refreshed in the
+    # background too, so that a removed logo is noticed even with little
+    # traffic.
+    due = [
+        produit
+        for produit in produits
+        if produit not in deferred and not _LOGO_CACHE.get(produit["idProduit"])[0]
+    ]
+    if deferred or due:
+        _start_logo_warmup(deferred + due)
 
     beers.sort(key=lambda beer: (beer.get("nom") or "").lower())
     return beers
@@ -319,6 +342,9 @@ class BeerDetails(MethodResource):
             return BeerSchema().dump(match)
 
         image_uri = easybeer_client.logo_web_url(produit)
+        # The product sheet was fetched anyway: keep what it says, so that a
+        # beer whose logo was removed also leaves the list right away.
+        _LOGO_CACHE.set(match["idProduit"], image_uri)
         if not image_uri:
             LOGGER.info("Beer %s has no logo_web image, not found", slug)
             raise NotFound
